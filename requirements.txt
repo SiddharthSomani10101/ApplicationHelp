@@ -1,0 +1,8 @@
+beautifulsoup4
+langchain
+langchain-openai
+openai
+pandas
+playwright
+python-dotenv
+streamlit
