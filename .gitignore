@@ -1,2 +1,3 @@
 .env
 career_portals.db
+__pycache__

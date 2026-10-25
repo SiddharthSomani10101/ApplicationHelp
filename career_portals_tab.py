@@ -1,12 +1,10 @@
 import sqlite3
-from pathlib import Path
 from urllib.parse import urlparse
 
 import pandas as pd
 import streamlit as st
 
-
-DATABASE_PATH = Path(__file__).with_name("career_portals.db")
+from config import DATABASE_PATH
 
 
 def initialize_database() -> None:
