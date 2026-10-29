@@ -4,7 +4,6 @@ import os
 import re
 import sqlite3
 import sys
-from urllib.parse import urldefrag, urljoin, urlparse
 
 import pandas as pd
 import streamlit as st
@@ -23,14 +22,16 @@ from pydantic import BaseModel
 from career_portals_tab import get_portals
 from config import (
     DATABASE_PATH,
-    JOB_DETAILS_USER_PROMPT,
-    JOB_LISTING_USER_PROMPT,
-    JOB_SCAN_SYSTEM_PROMPT,
-    MAX_SCROLL_ROUNDS,
     MODEL,
     PAGE_TIMEOUT_SECONDS,
-    SCROLL_WAIT_MS,
-    STABLE_SCROLL_ROUNDS,
+)
+from prompts.career_portal_scan_system import CAREER_PORTAL_SCAN_SYSTEM_PROMPT
+from prompts.career_portal_scan_user import CAREER_PORTAL_SCAN_USER_PROMPT
+from prompts.job_page_extraction_system import JOB_PAGE_EXTRACTION_SYSTEM_PROMPT
+from prompts.job_page_extraction_user import JOB_PAGE_EXTRACTION_USER_PROMPT
+from tools.portal_navigation import (
+    create_portal_navigation_tool,
+    normalize_portal_url,
 )
 
 
@@ -118,6 +119,41 @@ def get_saved_jobs() -> list[tuple]:
         ).fetchall()
 
 
+def deduplicate_jobs(jobs: list[dict]) -> list[dict]:
+    """Keep one record per discovered listing URL and merge any missing fields."""
+    unique_jobs = []
+    job_indexes = {}
+    for job in jobs:
+        canonical_url = (
+            normalize_portal_url(job["job_url"]) if job.get("job_url") else None
+        )
+        key = (
+            ("url", canonical_url)
+            if canonical_url
+            else (
+                "title",
+                str(job.get("job_title", "")).casefold(),
+                str(job.get("company", "")).casefold(),
+            )
+        )
+        existing_index = job_indexes.get(key)
+        if existing_index is None:
+            job_indexes[key] = len(unique_jobs)
+            unique_jobs.append(job)
+            continue
+
+        existing_job = unique_jobs[existing_index]
+        for field in (
+            "location",
+            "employment_type",
+            "date_posted",
+            "description",
+        ):
+            if not existing_job.get(field) and job.get(field):
+                existing_job[field] = job[field]
+    return unique_jobs
+
+
 def extract_visible_text(html: str) -> str:
     """Remove non-content elements and return readable text from rendered HTML."""
     soup = BeautifulSoup(html, "html.parser")
@@ -133,83 +169,15 @@ def extract_visible_text(html: str) -> str:
     return "\n".join(line for line in lines if line)
 
 
-async def click_load_more(
-    page: AsyncPage,
-    metrics: dict[str, int],
-    attempted_clicks: set[tuple[str, int, int, int]],
-) -> bool:
-    """Click one untried visible 'load more' control, if the page has one."""
-    name_pattern = re.compile(
-        r"^(?:load|show|view)\s+more(?:\s+(?:jobs|openings|positions|results))?$",
-        re.IGNORECASE,
+async def load_page(page: AsyncPage, url: str) -> str:
+    """Open a page and return its initially rendered HTML for agent inspection."""
+    await page.goto(
+        url,
+        wait_until="domcontentloaded",
+        timeout=PAGE_TIMEOUT_SECONDS * 1000,
     )
-    # Try common accessible labels used by career portals for paginated listings.
-    for role in ("button", "link"):
-        candidates = page.get_by_role(role, name=name_pattern)
-        for index in range(await candidates.count()):
-            candidate = candidates.nth(index)
-            if not await candidate.is_visible() or not await candidate.is_enabled():
-                continue
-            signature = (
-                role,
-                index,
-                metrics["height"],
-                metrics["textLength"],
-            )
-            # Avoid retrying the same control unless the page has changed.
-            if signature in attempted_clicks:
-                continue
-            await candidate.click(timeout=1000)
-            await page.wait_for_timeout(SCROLL_WAIT_MS)
-            attempted_clicks.add(signature)
-            return True
-    return False
-
-
-async def load_html(url: str, browser: AsyncBrowser) -> str:
-    """Render a portal in Chromium and return its HTML after listings finish loading."""
-    page = await browser.new_page()
-    try:
-        await page.goto(
-            url,
-            wait_until="domcontentloaded",
-            timeout=PAGE_TIMEOUT_SECONDS * 1000,
-        )
-        await page.wait_for_timeout(1000)
-
-        stable_rounds = 0
-        previous_metrics = None
-        attempted_clicks: set[tuple[str, int, int, int]] = set()
-        # Scroll until the document stops changing, so lazy-loaded jobs are included.
-        for _ in range(MAX_SCROLL_ROUNDS):
-            await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-            await page.wait_for_timeout(SCROLL_WAIT_MS)
-            metrics = await page.evaluate(
-                """() => ({
-                    height: document.documentElement.scrollHeight,
-                    textLength: document.body ? document.body.innerText.length : 0
-                })"""
-            )
-            if metrics == previous_metrics:
-                stable_rounds += 1
-            else:
-                stable_rounds = 0
-            if stable_rounds > 0 and await click_load_more(
-                page, metrics, attempted_clicks
-            ):
-                stable_rounds = 0
-            elif stable_rounds >= STABLE_SCROLL_ROUNDS:
-                break
-            previous_metrics = metrics
-        else:
-            raise ValueError(
-                "The page kept loading content; stopped scrolling before the scan "
-                "could confirm all listings were loaded."
-            )
-
-        return await page.content()
-    finally:
-        await page.close()
+    await page.wait_for_timeout(1000)
+    return await page.content()
 
 
 async def load_job_html(url: str, browser: AsyncBrowser) -> str:
@@ -227,76 +195,124 @@ async def load_job_html(url: str, browser: AsyncBrowser) -> str:
         await page.close()
 
 
-def get_job_page_links(html: str, portal_url: str) -> list[tuple[str, str]]:
-    """Return absolute URLs and labels for links found on a career portal."""
-    soup = BeautifulSoup(html, "html.parser")
-    links = []
-    seen_urls = set()
-    portal_page = urldefrag(portal_url)[0].rstrip("/")
-    for anchor in soup.select("a[href]"):
-        label = anchor.get_text(" ", strip=True)
-        candidate_url = urldefrag(urljoin(portal_url, anchor["href"].strip()))[0]
-        parsed_url = urlparse(candidate_url)
-        if (
-            not label
-            or parsed_url.scheme not in {"http", "https"}
-            or candidate_url.rstrip("/") == portal_page
-            or candidate_url in seen_urls
-        ):
-            continue
-        links.append((label, candidate_url))
-        seen_urls.add(candidate_url)
-    return links
-
-
 async def get_jobs_from_portal(
-    agent,
+    model: ChatOpenAI,
     company: str,
     portal_url: str,
     browser: AsyncBrowser,
+    search_criteria: dict[str, str] | None = None,
+    scan_statuses: list[dict[str, str | None]] | None = None,
 ) -> list[dict]:
-    """Extract structured job listings from a single rendered career portal."""
-    html = await load_html(portal_url, browser)
-    soup = BeautifulSoup(html, "html.parser")
-    page_title = soup.title.get_text(" ", strip=True) if soup.title else ""
-    page_text = extract_visible_text(html)
-    if not page_text:
-        raise ValueError("No readable job details found.")
-    job_page_links = get_job_page_links(html, portal_url)
-    formatted_links = "\n".join(
-        f"- {label}: {url}" for label, url in job_page_links
-    )
+    """Use an LLM agent and stateful browser tools to scan a portal recursively."""
+    if normalize_portal_url(portal_url) is None:
+        raise ValueError(f"Unsupported or unsafe career portal URL: {portal_url}")
+    page = await browser.new_page()
+    try:
+        html = await load_page(page, portal_url)
+        soup = BeautifulSoup(html, "html.parser")
+        page_title = soup.title.get_text(" ", strip=True) if soup.title else ""
+        page_text = extract_visible_text(html)
+        if not page_text:
+            raise ValueError("No readable job details found.")
 
-    result = agent.invoke(
-        {
-            "messages": [
-                {
-                    "role": "user",
-                    "content": JOB_LISTING_USER_PROMPT.format(
-                        company=company,
-                        portal_url=portal_url,
-                        page_title=page_title,
-                        formatted_links=formatted_links or "(none)",
-                        page_text=page_text,
-                    ),
-                }
-            ]
-        }
-    )
-    structured_response = result.get("structured_response")
-    if not isinstance(structured_response, JobsResponse):
-        raise ValueError("The agent did not return a valid structured jobs response.")
-    valid_job_urls = {url for _, url in job_page_links}
-    jobs = []
-    for job in structured_response.jobs:
-        job_data = job.model_dump()
-        job_data["company"] = job.company or company
-        job_data["job_url"] = (
-            job.job_url if job.job_url in valid_job_urls else None
+        (
+            portal_tools,
+            available_links,
+            statuses,
+        ) = create_portal_navigation_tool(
+            page,
+            portal_url,
+            html,
         )
-        job_data["career_portal"] = portal_url
-        jobs.append(job_data)
-    return jobs
+        portal_agent = create_agent(
+            model=model,
+            tools=portal_tools,
+            system_prompt=CAREER_PORTAL_SCAN_SYSTEM_PROMPT,
+            response_format=JobsResponse,
+        )
+        formatted_links = "\n".join(
+            f"- {details['label']}: {details['url']}"
+            for details in available_links.values()
+        )
+        formatted_criteria = (
+            "\n".join(
+                f"- {name}: {value}"
+                for name, value in (search_criteria or {}).items()
+                if value.strip()
+            )
+            or "(none supplied)"
+        )
+
+        try:
+            result = await portal_agent.ainvoke(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": CAREER_PORTAL_SCAN_USER_PROMPT.format(
+                                company=company,
+                                portal_url=portal_url,
+                                page_title=page_title,
+                                formatted_links=formatted_links or "(none)",
+                                page_text=page_text,
+                                search_criteria=formatted_criteria,
+                            ),
+                        }
+                    ]
+                },
+                config={"recursion_limit": 180},
+            )
+        finally:
+            if scan_statuses is not None:
+                scan_statuses.extend(statuses)
+        structured_response = result.get("structured_response")
+        if not isinstance(structured_response, JobsResponse):
+            raise ValueError("The agent did not return a valid structured jobs response.")
+
+        normalized_links = {
+            canonical_url: details
+            for canonical_url, details in available_links.items()
+        }
+        jobs = []
+        seen_jobs = set()
+        for job in structured_response.jobs:
+            canonical_job_url = (
+                normalize_portal_url(job.job_url) if job.job_url else None
+            )
+            matching_link = (
+                normalized_links.get(canonical_job_url)
+                if canonical_job_url
+                else None
+            )
+            job_url = matching_link["url"] if matching_link else None
+            if (
+                matching_link
+                and canonical_job_url
+                == normalize_portal_url(matching_link["source_portal"])
+            ):
+                matching_link = None
+                job_url = None
+            dedupe_key = (
+                ("url", canonical_job_url)
+                if matching_link
+                else ("title", job.job_title.casefold(), company.casefold())
+            )
+            if dedupe_key in seen_jobs:
+                continue
+            seen_jobs.add(dedupe_key)
+            job_data = job.model_dump()
+            job_data["company"] = job.company or company
+            job_data["job_url"] = job_url
+            job_data["career_portal"] = (
+                matching_link["source_portal"]
+                if matching_link
+                else portal_url
+            )
+            jobs.append(job_data)
+
+        return jobs
+    finally:
+        await page.close()
 
 
 async def get_job_details(
@@ -312,12 +328,12 @@ async def get_job_details(
     if not page_text:
         raise ValueError("No readable job details found on the job page.")
 
-    result = agent.invoke(
+    result = await agent.ainvoke(
         {
             "messages": [
                 {
                     "role": "user",
-                    "content": JOB_DETAILS_USER_PROMPT.format(
+                    "content": JOB_PAGE_EXTRACTION_USER_PROMPT.format(
                         company=job["company"],
                         job_title=job["job_title"],
                         job_url=job["job_url"],
@@ -329,9 +345,9 @@ async def get_job_details(
         }
     )
     structured_response = result.get("structured_response")
-    if not isinstance(structured_response, JobsResponse) or not structured_response.jobs:
+    if not isinstance(structured_response, Job):
         raise ValueError("The agent did not return valid details for this job page.")
-    return structured_response.jobs[0]
+    return structured_response
 
 
 async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
@@ -344,17 +360,17 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
         api_key=api_key,
         use_responses_api=True,
     )
-    agent = create_agent(
+    details_agent = create_agent(
         model=model,
         tools=[],
-        system_prompt=JOB_SCAN_SYSTEM_PROMPT,
-        response_format=JobsResponse,
+        system_prompt=JOB_PAGE_EXTRACTION_SYSTEM_PROMPT,
+        response_format=Job,
     )
-
     jobs = []
     portal_jobs_list = []
     successful_portal_count = 0
     warnings = []
+    portal_scan_statuses: list[dict[str, str | None]] = []
     async with async_playwright() as playwright:
         try:
             browser = await playwright.chromium.launch(headless=True)
@@ -368,19 +384,34 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
             # Reuse one browser for every portal; each portal gets a fresh page.
             for _, company, portal_url in portals:
                 print(f"Scanning {company} ({portal_url})...", flush=True)
+                this_portal_statuses: list[dict[str, str | None]] = []
                 try:
                     portal_jobs = await get_jobs_from_portal(
-                        agent, company, portal_url, browser
+                        model,
+                        company,
+                        portal_url,
+                        browser,
+                        scan_statuses=this_portal_statuses,
                     )
                 except (APIError, PlaywrightError, TimeoutError, ValueError) as exc:
+                    portal_scan_statuses.extend(this_portal_statuses)
+                    portal_scan_statuses.append(
+                        {
+                            "url": portal_url,
+                            "status": "failed",
+                            "error": str(exc),
+                        }
+                    )
                     warning = f"{company}: could not scan {portal_url}: {exc}"
                     warnings.append(warning)
                     print(f"Scan warning: {warning}", flush=True)
                     continue
+                portal_scan_statuses.extend(this_portal_statuses)
                 successful_portal_count += 1
                 print(f"{company}: found {len(portal_jobs)} openings.", flush=True)
                 portal_jobs_list.extend(portal_jobs)
 
+            portal_jobs_list = deduplicate_jobs(portal_jobs_list)
             total_openings = len(portal_jobs_list)
             print(
                 f"Found {total_openings} available openings across "
@@ -407,7 +438,9 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
                         flush=True,
                     )
                     try:
-                        details = await get_job_details(agent, job, browser)
+                        details = await get_job_details(
+                            details_agent, job, browser
+                        )
                     except (
                         APIError,
                         PlaywrightError,
@@ -454,6 +487,12 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
             )
         finally:
             await browser.close()
+    warnings.extend(
+        "Portal scan status: "
+        f"{status['url']}: {status['status']}"
+        + (f": {status['error']}" if status["error"] else "")
+        for status in portal_scan_statuses
+    )
     return jobs, warnings
 
 
@@ -476,16 +515,18 @@ def render() -> None:
     st.header("Available jobs")
     st.write(
         "Scan each saved career portal with Playwright. Dynamically loaded page "
-        "content is sent to the LLM to identify current job openings."
+        "content, interactive filters, and relevant linked recruitment portals "
+        "are explored by the agent to identify current job openings."
     )
     portals = get_portals()
     if not portals:
         st.info("Add at least one career portal before starting a scan.")
     elif st.button("Scan all career portals", type="primary"):
         st.session_state["scan_completed"] = False
+        st.session_state["scan_warnings"] = []
         try:
             with st.spinner(
-                "Loading career portals and individual job pages with Playwright..."
+                "Exploring career portals, filters, and individual job pages..."
             ):
                 jobs, warnings = scan_all_portals(portals)
             replace_saved_jobs(jobs)
@@ -510,9 +551,16 @@ def render() -> None:
 
         warnings = st.session_state.get("scan_warnings", [])
         if warnings:
-            with st.expander(f"Scan warnings ({len(warnings)})"):
+            with st.expander(f"Scan reports ({len(warnings)})"):
                 for warning in warnings:
-                    st.warning(warning)
+                    if warning.startswith("Portal scan status:"):
+                        report = warning[len("Portal scan status: "):]
+                        if ": failed" in report or ": action_failed" in report:
+                            st.warning(report)
+                        else:
+                            st.info(report)
+                    else:
+                        st.warning(warning)
 
     st.subheader("Latest saved jobs")
     if saved_jobs:

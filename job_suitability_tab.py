@@ -6,7 +6,6 @@ from typing import Literal
 
 import streamlit as st
 from langchain.agents import create_agent
-from langchain.tools import tool
 from langchain_openai import ChatOpenAI
 from openai import APIError
 from pydantic import BaseModel, Field
@@ -14,10 +13,11 @@ from pydantic import BaseModel, Field
 from available_jobs_tab import get_saved_jobs
 from config import (
     DATABASE_PATH,
-    FEEDBACK_SYSTEM_PROMPT,
     MODEL,
-    SUITABILITY_SYSTEM_PROMPT,
 )
+from prompts.feedback_system_prompt import FEEDBACK_SYSTEM_PROMPT
+from prompts.suitability_system_prompt import SUITABILITY_SYSTEM_PROMPT
+from tools.preference_updates import create_preference_update_tool
 
 
 class SuitabilityEvaluation(BaseModel):
@@ -28,18 +28,6 @@ class SuitabilityEvaluation(BaseModel):
     matching_criteria: list[str] = Field(default_factory=list)
     concerns: list[str] = Field(default_factory=list)
     unknowns: list[str] = Field(default_factory=list)
-
-
-class PreferenceUpdate(BaseModel):
-    """A free-text preference update supported by user feedback."""
-
-    reason: str = Field(description="The user's stated reason for this change")
-    preference_text: str = Field(
-        description=(
-            "The complete revised preference text, preserving existing preferences "
-            "and incorporating only the durable change stated by the user"
-        ),
-    )
 
 
 def get_user_preferences() -> dict:
@@ -160,15 +148,10 @@ def create_feedback_agent(updated_preferences: dict[str, bool]):
     if not api_key:
         raise ValueError("Set OPENAI_API_KEY in your .env file to process feedback.")
 
-    @tool(args_schema=PreferenceUpdate)
-    def update_user_preferences(
-        reason: str,
-        preference_text: str,
-    ) -> str:
-        """Replace preference text only for a durable user-stated preference change."""
-        result, changed = apply_preference_updates(preference_text, reason)
-        updated_preferences["value"] = changed
-        return result
+    update_preferences_tool = create_preference_update_tool(
+        updated_preferences,
+        apply_preference_updates,
+    )
 
     return create_agent(
         model=ChatOpenAI(
@@ -176,7 +159,7 @@ def create_feedback_agent(updated_preferences: dict[str, bool]):
             api_key=api_key,
             use_responses_api=True,
         ),
-        tools=[update_user_preferences],
+        tools=[update_preferences_tool],
         system_prompt=FEEDBACK_SYSTEM_PROMPT,
     )
 
