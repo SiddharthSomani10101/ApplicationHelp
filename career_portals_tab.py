@@ -20,7 +20,7 @@ def initialize_database() -> None:
             )
             """
         )
-
+        #connection.execute("DELETE FROM available_jobs")
 
 def add_portal(company_name: str, url: str) -> bool:
     with sqlite3.connect(DATABASE_PATH) as connection:

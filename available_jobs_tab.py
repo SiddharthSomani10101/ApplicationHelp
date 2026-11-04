@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import sys
+from urllib.parse import urljoin
 
 import pandas as pd
 import streamlit as st
@@ -33,6 +34,7 @@ from tools.portal_navigation import (
     create_portal_navigation_tool,
     normalize_portal_url,
 )
+from user_preferences import get_user_preferences, save_user_preferences
 
 
 class Job(BaseModel):
@@ -103,6 +105,67 @@ def replace_saved_jobs(jobs: list[dict]) -> None:
                     for job in jobs
                 ],
             )
+
+
+def add_new_saved_jobs(jobs: list[dict]) -> int:
+    """Append jobs not already saved, matching by URL or company and title."""
+    initialize_jobs_table()
+    with closing(sqlite3.connect(DATABASE_PATH)) as connection:
+        with connection:
+            existing_jobs = connection.execute(
+                "SELECT company, job_title, job_url FROM available_jobs"
+            ).fetchall()
+            known_keys = set()
+            for company, title, job_url in existing_jobs:
+                known_keys.update(_job_identity_keys(company, title, job_url))
+
+            new_jobs = []
+            for job in jobs:
+                keys = _job_identity_keys(
+                    job["company"],
+                    job["job_title"],
+                    job.get("job_url"),
+                )
+                if known_keys.intersection(keys):
+                    continue
+                known_keys.update(keys)
+                new_jobs.append(job)
+
+            connection.executemany(
+                """
+                INSERT INTO available_jobs (
+                    company, job_title, location, employment_type, date_posted,
+                    description, job_url, career_portal
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        job["company"],
+                        job["job_title"],
+                        job.get("location"),
+                        job.get("employment_type"),
+                        job.get("date_posted"),
+                        job.get("description"),
+                        job.get("job_url"),
+                        job["career_portal"],
+                    )
+                    for job in new_jobs
+                ],
+            )
+    return len(new_jobs)
+
+
+def _job_identity_keys(
+    company: str,
+    title: str,
+    job_url: str | None,
+) -> set[tuple[str, ...]]:
+    """Identify a job by its URL, or by company and title when no URL exists."""
+    canonical_url = normalize_portal_url(job_url) if job_url else None
+    if canonical_url:
+        return {("url", canonical_url)}
+    return {("title", company.strip().casefold(), title.strip().casefold())}
 
 
 def get_saved_jobs() -> list[tuple]:
@@ -200,8 +263,6 @@ async def get_jobs_from_portal(
     company: str,
     portal_url: str,
     browser: AsyncBrowser,
-    search_criteria: dict[str, str] | None = None,
-    scan_statuses: list[dict[str, str | None]] | None = None,
 ) -> list[dict]:
     """Use an LLM agent and stateful browser tools to scan a portal recursively."""
     if normalize_portal_url(portal_url) is None:
@@ -212,89 +273,51 @@ async def get_jobs_from_portal(
         soup = BeautifulSoup(html, "html.parser")
         page_title = soup.title.get_text(" ", strip=True) if soup.title else ""
         page_text = extract_visible_text(html)
+        print("\n\n\n\n\n\n\n\n page text: ", page_text, flush=True)
         if not page_text:
             raise ValueError("No readable job details found.")
 
-        (
-            portal_tools,
-            available_links,
-            statuses,
-        ) = create_portal_navigation_tool(
-            page,
-            portal_url,
-            html,
-        )
+        portal_tools = create_portal_navigation_tool(page, portal_url)
         portal_agent = create_agent(
             model=model,
             tools=portal_tools,
             system_prompt=CAREER_PORTAL_SCAN_SYSTEM_PROMPT,
             response_format=JobsResponse,
         )
-        formatted_links = "\n".join(
-            f"- {details['label']}: {details['url']}"
-            for details in available_links.values()
+        result = await portal_agent.ainvoke(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": CAREER_PORTAL_SCAN_USER_PROMPT.format(
+                            company=company,
+                            portal_url=portal_url,
+                            page_title=page_title,
+                            page_text=page_text,
+                        ),
+                    }
+                ]
+            },
+            config={"recursion_limit": 180},
         )
-        formatted_criteria = (
-            "\n".join(
-                f"- {name}: {value}"
-                for name, value in (search_criteria or {}).items()
-                if value.strip()
-            )
-            or "(none supplied)"
-        )
-
-        try:
-            result = await portal_agent.ainvoke(
-                {
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": CAREER_PORTAL_SCAN_USER_PROMPT.format(
-                                company=company,
-                                portal_url=portal_url,
-                                page_title=page_title,
-                                formatted_links=formatted_links or "(none)",
-                                page_text=page_text,
-                                search_criteria=formatted_criteria,
-                            ),
-                        }
-                    ]
-                },
-                config={"recursion_limit": 180},
-            )
-        finally:
-            if scan_statuses is not None:
-                scan_statuses.extend(statuses)
         structured_response = result.get("structured_response")
+        print(f"Structured response from portal agent: {structured_response}", flush=True)
         if not isinstance(structured_response, JobsResponse):
             raise ValueError("The agent did not return a valid structured jobs response.")
 
-        normalized_links = {
-            canonical_url: details
-            for canonical_url, details in available_links.items()
-        }
         jobs = []
         seen_jobs = set()
         for job in structured_response.jobs:
-            canonical_job_url = (
-                normalize_portal_url(job.job_url) if job.job_url else None
-            )
-            matching_link = (
-                normalized_links.get(canonical_job_url)
-                if canonical_job_url
+            job_url = (
+                normalize_portal_url(urljoin(portal_url, job.job_url))
+                if job.job_url
                 else None
             )
-            job_url = matching_link["url"] if matching_link else None
-            if (
-                matching_link
-                and canonical_job_url
-                == normalize_portal_url(matching_link["source_portal"])
-            ):
-                matching_link = None
+            if job_url == normalize_portal_url(portal_url):
                 job_url = None
             dedupe_key = (
-                ("url", canonical_job_url)
-                if matching_link
+                ("url", job_url)
+                if job_url
                 else ("title", job.job_title.casefold(), company.casefold())
             )
             if dedupe_key in seen_jobs:
@@ -303,11 +326,7 @@ async def get_jobs_from_portal(
             job_data = job.model_dump()
             job_data["company"] = job.company or company
             job_data["job_url"] = job_url
-            job_data["career_portal"] = (
-                matching_link["source_portal"]
-                if matching_link
-                else portal_url
-            )
+            job_data["career_portal"] = portal_url
             jobs.append(job_data)
 
         return jobs
@@ -373,7 +392,7 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
     portal_scan_statuses: list[dict[str, str | None]] = []
     async with async_playwright() as playwright:
         try:
-            browser = await playwright.chromium.launch(headless=True)
+            browser = await playwright.chromium.launch(headless=False)
         except PlaywrightError as exc:
             raise ValueError(
                 "Could not start Playwright Chromium. Install the browser with "
@@ -384,17 +403,14 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
             # Reuse one browser for every portal; each portal gets a fresh page.
             for _, company, portal_url in portals:
                 print(f"Scanning {company} ({portal_url})...", flush=True)
-                this_portal_statuses: list[dict[str, str | None]] = []
                 try:
                     portal_jobs = await get_jobs_from_portal(
                         model,
                         company,
                         portal_url,
                         browser,
-                        scan_statuses=this_portal_statuses,
                     )
                 except (APIError, PlaywrightError, TimeoutError, ValueError) as exc:
-                    portal_scan_statuses.extend(this_portal_statuses)
                     portal_scan_statuses.append(
                         {
                             "url": portal_url,
@@ -406,7 +422,6 @@ async def _scan_all_portals_async(portals: list[tuple[int, str, str]]):
                     warnings.append(warning)
                     print(f"Scan warning: {warning}", flush=True)
                     continue
-                portal_scan_statuses.extend(this_portal_statuses)
                 successful_portal_count += 1
                 print(f"{company}: found {len(portal_jobs)} openings.", flush=True)
                 portal_jobs_list.extend(portal_jobs)
@@ -510,6 +525,36 @@ def scan_all_portals(portals: list[tuple[int, str, str]]):
         ) from exc
 
 
+def _render_user_preferences() -> None:
+    """Show and update the preferences used by the suitability evaluator."""
+    try:
+        preferences = get_user_preferences()
+    except (RuntimeError, sqlite3.Error) as exc:
+        st.error(f"Could not load user preferences: {exc}")
+        return
+
+    with st.expander("View or update user preferences"):
+        with st.form("available_jobs_preferences_form"):
+            preference_text = st.text_area(
+                "Describe your job preferences",
+                value=preferences["preference_text"],
+                height=180,
+            )
+            submitted = st.form_submit_button("Save preferences", type="primary")
+
+        if not submitted:
+            return
+        if not preference_text.strip():
+            st.error("Enter your job preferences before saving.")
+            return
+        try:
+            save_user_preferences(preference_text.strip())
+        except sqlite3.Error as exc:
+            st.error(f"Could not save user preferences: {exc}")
+            return
+        st.success("User preferences updated.")
+
+
 def render() -> None:
     """Render the available-jobs screen and handle scans and their results."""
     st.header("Available jobs")
@@ -518,10 +563,66 @@ def render() -> None:
         "content, interactive filters, and relevant linked recruitment portals "
         "are explored by the agent to identify current job openings."
     )
+    _render_user_preferences()
+
     portals = get_portals()
+    scan_all = False
     if not portals:
         st.info("Add at least one career portal before starting a scan.")
-    elif st.button("Scan all career portals", type="primary"):
+    else:
+        st.subheader("Scan an individual career portal")
+        st.caption(
+            "Existing saved jobs are kept; individual scans add only jobs "
+            "that are not already saved."
+        )
+        for portal_id, company, portal_url in portals:
+            company_column, url_column, scan_column = st.columns([2, 5, 1])
+            company_column.write(f"**{company}**")
+            url_column.write(portal_url)
+            if scan_column.button(
+                "Scan jobs",
+                key=f"scan_jobs_portal_{portal_id}",
+            ):
+                warnings = []
+                portal = (portal_id, company, portal_url)
+                st.session_state["scan_completed"] = False
+                try:
+                    with st.spinner(f"Scanning {company}..."):
+                        jobs, warnings = scan_all_portals([portal])
+                        failed_prefix = (
+                            f"{company}: could not scan {portal_url}:"
+                        )
+                        portal_failed = any(
+                            warning.startswith(failed_prefix)
+                            for warning in warnings
+                        )
+                        if not portal_failed:
+                            added_count = add_new_saved_jobs(jobs)
+
+                    if portal_failed:
+                        st.error(f"Could not scan {company}'s career portal.")
+                    else:
+                        st.success(
+                            f"Scan complete for {company}: found {len(jobs)} "
+                            f"jobs; added {added_count} new jobs."
+                        )
+                    for warning in warnings:
+                        st.warning(warning)
+                except sqlite3.Error as exc:
+                    st.error(f"Could not save scanned jobs: {exc}")
+                except ValueError as exc:
+                    st.error(str(exc))
+                except (
+                    APIError,
+                    PlaywrightError,
+                    TimeoutError,
+                    RuntimeError,
+                ) as exc:
+                    st.error(f"Could not complete the scan for {company}: {exc}")
+
+        st.divider()
+        scan_all = st.button("Scan all career portals", type="primary")
+    if portals and scan_all:
         st.session_state["scan_completed"] = False
         st.session_state["scan_warnings"] = []
         try:
